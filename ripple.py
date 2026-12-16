@@ -32,7 +32,7 @@ def valid_url(value: str) -> bool:
         return False
     if parsed.scheme not in ('http', 'https'):
         return False
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc:
         return False
     if not parsed.hostname:
         return False

@@ -81,6 +81,29 @@ def _to_utc_date(ts):
         return ""
 
 
+import re
+
+_LABEL = r"[A-Za-z0-9_-]+"
+_HANDLE = _LABEL + r"(?:\." + _LABEL + r")*"
+
+_PATTERNS = {
+    "reddit": (
+        r"https://www\.reddit\.com/(?:r|user)/" + _LABEL
+        + r"/comments/" + _LABEL
+        + r"(?:/" + _LABEL + r")?/?"
+    ),
+    "bluesky": r"https://bsky\.app/profile/" + _HANDLE + r"/post/" + _LABEL,
+}
+
+
+def valid_evidence(platform, url) -> bool:
+    if type(platform) is not str or type(url) is not str:
+        return False
+    pattern = _PATTERNS.get(platform)
+    if pattern is None:
+        return False
+    return re.fullmatch(pattern, url) is not None
+
 def _emit(rec):
     print(json.dumps(rec, ensure_ascii=False))
 
@@ -106,6 +129,17 @@ def collect_github(query):
 
 
 # ── Reddit (OAuth) ─────────────────────────────────────────────────────
+def canonical_reddit_url(permalink):
+    # The subreddit and post ID identify the story. Drop the optional
+    # presentation slug, including Unicode and percent-encoded titles.
+    if not isinstance(permalink, str):
+        return ""
+    if "?" in permalink or "#" in permalink:
+        return ""
+    match = re.fullmatch(r"(/(?:r|user)/[A-Za-z0-9_-]+/comments/[A-Za-z0-9_-]+)(?:/[^/]*)?/?", permalink)
+    return "https://www.reddit.com" + (match[1] if match else permalink)
+
+
 def collect_reddit(query):
     token = os.environ.get("REDDIT_TOKEN")
     if not token:
@@ -125,7 +159,7 @@ def collect_reddit(query):
             "id": str(d["id"]),
             "text": (d.get("title") or "") + " " + (d.get("selftext") or ""),
             "date": _to_utc_date(d.get("created_utc")),
-            "url": "https://www.reddit.com" + d["permalink"],
+            "url": canonical_reddit_url(d.get("permalink")),
         }
 
 
@@ -216,6 +250,9 @@ def main():
     buf = []
     try:
         for rec in collector(args.query):
+            if args.source in ("reddit", "bluesky") and not valid_evidence(args.source, rec.get("url")):
+                print("partial-page: invalid evidence URL skipped", file=sys.stderr)
+                continue
             for field in ("platform", "id", "text", "date", "url"):
                 val = rec.get(field)
                 if not isinstance(val, str) or not val.strip():

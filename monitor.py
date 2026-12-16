@@ -4,6 +4,20 @@ import argparse, fcntl, json, os, re, subprocess, sys, tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import importlib.util
+
+_spec = importlib.util.spec_from_file_location("recovery", Path(__file__).resolve().with_name("recovery.py"))
+_recovery = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_recovery)
+recover = _recovery.recover
+
+
+def durable_publish(stage, state, today):
+    # Every run uses a separate temporary child of the locked state directory.
+    if stage.resolve().parent != state.resolve() or stage.resolve().name in ("reports", ".pending"):
+        raise ValueError("Use a separate staging directory")
+    _recovery.durable_publish(stage, state, today)
+
 RETENTION = 21
 HERE = Path(__file__).resolve().parent
 COLLECT = str(HERE / "collect_feed.py")
@@ -31,7 +45,7 @@ def valid_url(value: str) -> bool:
         return False
     if parsed.scheme not in ('http', 'https'):
         return False
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc:
         return False
     if not parsed.hostname:
         return False
@@ -200,7 +214,8 @@ def annotate(state_dir, reports_dir, today, manifest):
             if entry is None:
                 baseline_available = False
                 break
-            if any(row.get("truncated",True) or row.get("empty",False) for row in entry.values()):
+            # A confirmed zero is a completed sample. Missing or truncated runs are not.
+            if any(row.get("truncated",True) for row in entry.values()):
                 baseline_available = False
                 break
             # Require identical source set across window
@@ -213,6 +228,7 @@ def annotate(state_dir, reports_dir, today, manifest):
                 brand["emerging_hashtags"] = []
                 brand["baseline_available"] = False
 
+        meta["sample_day_utc"] = today
         meta["collection_manifest"] = manifest
         meta["status"] = "sample"
         meta["history_ready"] = baseline_available
@@ -231,7 +247,8 @@ def main():
     p.add_argument("--state", required=True)
     args = p.parse_args()
 
-    if not args.brand.strip():
+    args.brand=args.brand.strip()
+    if not args.brand:
         sys.exit("brand must not be blank")
 
     state_dir = Path(args.state).resolve()
@@ -253,6 +270,8 @@ def main():
         else:
             brand_file.write_text(args.brand, encoding="utf-8")
 
+        _recovery.cleanup(state_dir)
+        recover(state_dir)
         today = datetime.now(timezone.utc).date()
         cutoff = (today - timedelta(days=RETENTION)).isoformat()
 
@@ -271,7 +290,7 @@ def main():
 
         reports_dir = state_dir / "reports"
         reports_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=state_dir) as stage:
+        with tempfile.TemporaryDirectory(prefix=".journal_",dir=state_dir) as stage:
             _atomic_write(Path(stage)/"history.jsonl", list(merged.values()))
             for days in (1, 7):
                 subprocess.run(
@@ -282,11 +301,10 @@ def main():
                 )
 
             coverage=annotate(state_dir,Path(stage),today,manifest)
-            for report in Path(stage).glob("ripple_*.json"):
-                os.replace(report,reports_dir/report.name)
-            os.replace(Path(stage)/"history.jsonl",state_dir/"history.jsonl")
-            atomic_write(state_dir/"coverage.json",coverage)
-        print(f"ok: {len(merged)} records, {len(new_records)} new")
+            atomic_write(Path(stage)/"coverage.json",coverage)
+            durable_publish(Path(stage), state_dir, today)
+        _recovery.confirm_sample_day(today)
+        print(f"Sample {today} UTC: {len(merged)} records, {len(new_records)} new")
     finally:
         lock_fd.close()
 
